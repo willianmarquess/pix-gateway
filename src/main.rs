@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod http;
+mod mongo;
 mod telemetry;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -2,6 +2,7 @@ use std::{env, error::Error, net::SocketAddr};
 
 pub(crate) struct Config {
     pub(crate) http_addr: SocketAddr,
+    pub(crate) mongodb_uri: String,
 }
 
 impl Config {
@@ -14,6 +15,7 @@ impl Config {
 
         Ok(Self {
             http_addr: http_addr.parse()?,
+            mongodb_uri: env::var("MONGODB_URI")?,
         })
     }
 }
