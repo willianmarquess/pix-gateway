@@ -1,9 +1,11 @@
 mod app;
 mod config;
 mod http;
+mod telemetry;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv()?;
+    telemetry::init();
     let config = config::Config::from_env()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

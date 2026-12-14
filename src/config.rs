@@ -9,7 +9,7 @@ impl Config {
         let http_addr = match env::var("HTTP_ADDR") {
             Ok(value) => value,
             Err(env::VarError::NotPresent) => "0.0.0.0:3333".to_owned(),
-            Err(error) => return Err(error.into())
+            Err(error) => return Err(error.into()),
         };
 
         Ok(Self {
