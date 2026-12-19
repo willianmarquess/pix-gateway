@@ -1,4 +1,5 @@
 mod app;
+mod charge;
 mod config;
 mod http;
 mod merchant;
