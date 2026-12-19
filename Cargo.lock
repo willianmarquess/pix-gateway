@@ -1315,6 +1315,8 @@ dependencies = [
  "axum",
  "dotenvy",
  "mongodb",
+ "serde",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

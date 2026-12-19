@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod http;
+mod merchant;
 mod mongo;
 mod telemetry;
 
