@@ -4,6 +4,7 @@ mod config;
 mod http;
 mod merchant;
 mod mongo;
+mod psp;
 mod telemetry;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

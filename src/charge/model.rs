@@ -1,7 +1,56 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IssuanceStatus {
     Pending,
+    Issued,
+    Rejected,
+    Unknown,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssuanceData {
+    pub(crate) psp_binding_id: String,
+    pub(crate) txid: String,
+    pub(crate) location: String,
+    pub(crate) pix_copy_and_paste: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssuanceObservation {
+    Confirmed,
+    Rejected,
+    Uncertain,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid issuance transition from {current:?} using {observation:?}")]
+pub(crate) struct IssuanceTransitionError {
+    pub(crate) current: IssuanceStatus,
+    pub(crate) observation: IssuanceObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransitionOutcome {
+    Applied,
+    Unchanged,
+}
+
+const ISSUANCE_TRANSITIONS: &[(IssuanceStatus, IssuanceObservation, IssuanceStatus)] = {
+    use IssuanceObservation as O;
+    use IssuanceStatus as S;
+
+    &[
+        (S::Pending, O::Confirmed, S::Issued),
+        (S::Pending, O::Rejected, S::Rejected),
+        (S::Pending, O::Uncertain, S::Unknown),
+        (S::Unknown, O::Confirmed, S::Issued),
+        (S::Unknown, O::Rejected, S::Rejected),
+        (S::Unknown, O::Uncertain, S::Unknown),
+        (S::Issued, O::Confirmed, S::Issued),
+        (S::Issued, O::Uncertain, S::Issued),
+        (S::Rejected, O::Rejected, S::Rejected),
+        (S::Rejected, O::Uncertain, S::Rejected),
+    ]
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChargePurpose {
@@ -89,6 +138,7 @@ pub(crate) struct Charge {
     external_id: String,
     purpose: ChargePurpose,
     issuance_status: IssuanceStatus,
+    issuance_data: Option<IssuanceData>,
 }
 
 impl Charge {
@@ -106,6 +156,7 @@ impl Charge {
             external_id,
             purpose,
             issuance_status: IssuanceStatus::Pending,
+            issuance_data: None,
         })
     }
 
@@ -139,6 +190,49 @@ impl Charge {
 
     pub(crate) fn issuance_status(&self) -> IssuanceStatus {
         self.issuance_status
+    }
+
+    pub(crate) fn apply_issuance(
+        &mut self,
+        observation: IssuanceObservation,
+    ) -> Result<TransitionOutcome, IssuanceTransitionError> {
+        let next_status = ISSUANCE_TRANSITIONS
+            .iter()
+            .find_map(|&(current, received, next)| {
+                (current == self.issuance_status && received == observation).then_some(next)
+            })
+            .ok_or(IssuanceTransitionError {
+                current: self.issuance_status,
+                observation,
+            })?;
+
+        if next_status == self.issuance_status {
+            return Ok(TransitionOutcome::Unchanged);
+        }
+
+        self.issuance_status = next_status;
+
+        Ok(TransitionOutcome::Applied)
+    }
+
+    pub(super) fn restore(
+        id: String,
+        merchant_id: String,
+        external_id: String,
+        purpose: ChargePurpose,
+        issuance_status: IssuanceStatus,
+        issuance_data: Option<IssuanceData>,
+    ) -> Result<Self, ChargeError> {
+        let mut charge = Self::new(id, merchant_id, external_id, purpose)?;
+
+        charge.issuance_status = issuance_status;
+        charge.issuance_data = issuance_data;
+
+        Ok(charge)
+    }
+
+    pub(crate) fn issuance_data(&self) -> Option<&IssuanceData> {
+        self.issuance_data.as_ref()
     }
 }
 
@@ -190,6 +284,7 @@ mod tests {
             assert_eq!(charge.withdrawal_amount_cents(), withdrawal);
             assert_eq!(charge.total_amount_cents(), total);
             assert_eq!(charge.issuance_status(), IssuanceStatus::Pending);
+            assert!(charge.issuance_data().is_none());
         }
     }
 
@@ -236,5 +331,134 @@ mod tests {
         });
 
         assert!(matches!(result, Err(ChargeError::AmountOverflow)));
+    }
+
+    #[test]
+    fn uncertain_issuance_can_be_confirmed_later() {
+        let mut charge = create_charge(ChargePurpose::Purchase { amount_cents: 1000 }).unwrap();
+
+        charge
+            .apply_issuance(IssuanceObservation::Uncertain)
+            .unwrap();
+
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Unknown);
+
+        let outcome = charge
+            .apply_issuance(IssuanceObservation::Confirmed)
+            .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Applied);
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Issued);
+    }
+
+    #[test]
+    fn late_uncertainty_preserves_confirmed_issuance() {
+        let mut charge = create_charge(ChargePurpose::Purchase { amount_cents: 1000 }).unwrap();
+
+        charge
+            .apply_issuance(IssuanceObservation::Confirmed)
+            .unwrap();
+
+        let outcome = charge
+            .apply_issuance(IssuanceObservation::Uncertain)
+            .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Unchanged);
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Issued);
+    }
+
+    #[test]
+    fn contradictory_result_returns_error_without_changing_status() {
+        let mut charge = create_charge(ChargePurpose::Purchase { amount_cents: 1000 }).unwrap();
+
+        charge
+            .apply_issuance(IssuanceObservation::Confirmed)
+            .unwrap();
+
+        let result = charge.apply_issuance(IssuanceObservation::Rejected);
+
+        let error = result.expect_err("Contradiction must be rejected");
+
+        assert_eq!(error.current, IssuanceStatus::Issued);
+        assert_eq!(error.observation, IssuanceObservation::Rejected);
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Issued);
+    }
+
+    #[test]
+    fn definitive_results_are_idempotent_and_preserve_charge_data() {
+        for (observation, expected_status) in [
+            (IssuanceObservation::Confirmed, IssuanceStatus::Issued),
+            (IssuanceObservation::Rejected, IssuanceStatus::Rejected),
+        ] {
+            let purpose = ChargePurpose::Change {
+                purchase_cents: 1000,
+                withdrawal_cents: 500,
+            };
+            let mut charge = create_charge(purpose).unwrap();
+
+            assert_eq!(
+                charge.apply_issuance(observation).unwrap(),
+                TransitionOutcome::Applied
+            );
+            assert_eq!(
+                charge.apply_issuance(observation).unwrap(),
+                TransitionOutcome::Unchanged
+            );
+
+            assert_eq!(charge.issuance_status(), expected_status);
+            assert_eq!(charge.id(), "charge-1");
+            assert_eq!(charge.merchant_id(), "merchant-1");
+            assert_eq!(charge.external_id(), "order-123");
+            assert_eq!(charge.purpose(), purpose);
+            assert_eq!(charge.total_amount_cents(), 1500);
+        }
+    }
+
+    #[test]
+    fn repeated_uncertainty_can_be_resolved_by_definitive_rejection() {
+        let mut charge = create_charge(ChargePurpose::Withdrawal { amount_cents: 5000 }).unwrap();
+
+        assert_eq!(
+            charge
+                .apply_issuance(IssuanceObservation::Uncertain)
+                .unwrap(),
+            TransitionOutcome::Applied
+        );
+        assert_eq!(
+            charge
+                .apply_issuance(IssuanceObservation::Uncertain)
+                .unwrap(),
+            TransitionOutcome::Unchanged
+        );
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Unknown);
+        assert_eq!(
+            charge
+                .apply_issuance(IssuanceObservation::Rejected)
+                .unwrap(),
+            TransitionOutcome::Applied
+        );
+        assert_eq!(
+            charge
+                .apply_issuance(IssuanceObservation::Uncertain)
+                .unwrap(),
+            TransitionOutcome::Unchanged
+        );
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Rejected);
+    }
+
+    #[test]
+    fn confirmation_after_definitive_rejection_reports_conflict() {
+        let mut charge = create_charge(ChargePurpose::Purchase { amount_cents: 1000 }).unwrap();
+        charge
+            .apply_issuance(IssuanceObservation::Rejected)
+            .unwrap();
+
+        let error = charge
+            .apply_issuance(IssuanceObservation::Confirmed)
+            .expect_err("Conflicting confirmation must not replace rejection");
+
+        assert_eq!(error.current, IssuanceStatus::Rejected);
+        assert_eq!(error.observation, IssuanceObservation::Confirmed);
+        assert_eq!(charge.issuance_status(), IssuanceStatus::Rejected);
     }
 }
